@@ -103,7 +103,10 @@ func main() {
 	executors.Register("compute_checksum", executor.NewChecksumExecutor())
 	log.Println("Registered executors: demo_job, http_webhook, compute_checksum")
 
-	jobChannel := make(chan *model.Job, 200)
+	// The queue holds no more than the workers can start next. Everything else
+	// stays in the database, where it is durable and any instance can claim it.
+	const numWorkers = 5
+	jobChannel := make(chan *model.Job, numWorkers)
 	m := metrics.NewMetrics()
 
 	sched := scheduler.NewScheduler(
@@ -113,19 +116,26 @@ func main() {
 		jobChannel,
 	)
 	sched.EnableAdaptivePolling()
-	sched.Start()
-	defer sched.Stop()
+	sched.SetMaintenance(5*time.Second, func(ctx context.Context) {
+		changed, err := jobService.Maintain(ctx)
+		if err != nil {
+			log.Printf("Maintenance failed: %v", err)
+		} else if changed != "" {
+			log.Printf("Maintenance: %s", changed)
+		}
+	})
 
 	workers := worker.NewWorkerPool(
-		5,
+		numWorkers,
 		jobChannel,
 		executors,
 		jobService,
 		m,
 		10*time.Second,
 	)
+	workers.SetIdleNotifier(sched.Wake)
 	workers.Start()
-	defer workers.Stop()
+	sched.Start()
 
 	rateLimiter := api.NewRateLimiter(120, 30) // 120 req/min, burst 30 per IP/Key
 	defer rateLimiter.Stop()
@@ -189,6 +199,12 @@ func main() {
 	if err := server.Shutdown(ctx); err != nil {
 		log.Printf("Server shutdown error: %v", err)
 	}
+
+	// Stop claiming first, let running jobs finish, then hand back whatever
+	// was claimed but never started.
+	sched.Stop()
+	workers.Stop()
+	sched.ReleaseQueued()
 
 	log.Println("Shutdown complete")
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dipak0000812/orchestrix/internal/executor"
@@ -32,6 +33,14 @@ type WorkerPool struct {
 	// goroutine may be left running (leaked) rather than ever blocking
 	// process shutdown indefinitely.
 	forceStopTimeout time.Duration
+
+	// A running job's lease lasts leaseDuration and is renewed every
+	// heartbeatEvery. The heartbeat is also how a worker learns that its job
+	// was cancelled.
+	leaseDuration  time.Duration
+	heartbeatEvery time.Duration
+	// onIdle, if set, is called when a worker is ready for more work.
+	onIdle func()
 
 	// stopCh signals workers to stop picking up new jobs. It is separate
 	// from hardCtx so that Stop() does not immediately cancel in-flight
@@ -73,6 +82,8 @@ func NewWorkerPool(
 		// After force-cancelling, allow a further bounded window for
 		// cooperative executors to actually unwind before giving up.
 		forceStopTimeout: 5 * time.Second,
+		leaseDuration:    15 * time.Second,
+		heartbeatEvery:   time.Second,
 		stopCh:           make(chan struct{}),
 		hardCtx:          hardCtx,
 		hardCancel:       hardCancel,
@@ -124,115 +135,153 @@ func (p *WorkerPool) Stop() {
 	}
 }
 
+// SetIdleNotifier registers a callback run after each job, so the scheduler can
+// refill the queue without waiting for its next tick. Call before Start.
+func (p *WorkerPool) SetIdleNotifier(fn func()) {
+	p.onIdle = fn
+}
+
 // worker is the main worker loop.
 func (p *WorkerPool) worker(id int) {
 	defer p.wg.Done()
 
 	log.Printf("Worker %d started", id)
+	defer log.Printf("Worker %d stopping", id)
 
 	for {
+		// Checked on its own first: a select with both channels ready picks
+		// at random and could start a new job during shutdown.
 		select {
-		case job := <-p.jobChannel:
-			p.executeJob(id, job)
-
 		case <-p.stopCh:
-			log.Printf("Worker %d stopping", id)
 			return
+		default:
+		}
+
+		select {
+		case <-p.stopCh:
+			return
+		case job := <-p.jobChannel:
+			select {
+			case <-p.stopCh:
+				p.release(job)
+				return
+			default:
+			}
+			p.executeJob(id, job)
+			if p.onIdle != nil {
+				p.onIdle()
+			}
 		}
 	}
 }
 
-// executeJob executes a single job.
-func (p *WorkerPool) executeJob(workerID int, job *model.Job) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("Worker %d: PANIC during job %s: %v", workerID, job.ID, r)
-			// Deliberately independent of hardCtx/stopCh: finalizing job
-			// state after a panic must be attempted even if the pool is
-			// mid-shutdown, so it gets its own bounded-but-unrelated
-			// timeout rather than inheriting a context that may already
-			// be cancelled.
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			p.handleFailure(ctx, job, fmt.Errorf("panic: %v", r), false)
-		}
-	}()
+// recordTimeout bounds the writes that save a job's outcome.
+const recordTimeout = 5 * time.Second
 
-	log.Printf("Worker %d executing job %s (type: %s, attempt: %d)",
-		workerID, job.ID, job.Type, job.Attempt)
+func (p *WorkerPool) release(job *model.Job) {
+	ctx, cancel := context.WithTimeout(context.Background(), recordTimeout)
+	defer cancel()
+	if err := p.service.Release(ctx, job.ID); err != nil {
+		log.Printf("Failed to release job %s: %v", job.ID, err)
+	}
+}
+
+// executeJob runs one claimed job under a lease and records the outcome.
+func (p *WorkerPool) executeJob(workerID int, job *model.Job) {
+	startCtx, cancelStart := context.WithTimeout(context.Background(), recordTimeout)
+	attempt, ok, err := p.service.StartJob(startCtx, job.ID, p.leaseDuration)
+	cancelStart()
+	if err != nil {
+		log.Printf("Worker %d failed to start job %s: %v", workerID, job.ID, err)
+		return
+	}
+	if !ok {
+		log.Printf("Worker %d skipping job %s: no longer SCHEDULED", workerID, job.ID)
+		return
+	}
+	log.Printf("Worker %d executing job %s (type: %s, attempt: %d)", workerID, job.ID, job.Type, attempt)
 
 	ctx, cancel := context.WithTimeout(p.hardCtx, p.jobTimeout)
 	defer cancel()
 
-	// Transition to RUNNING
-	if err := p.service.TransitionState(ctx, job.ID, state.RUNNING); err != nil {
-		log.Printf("Worker %d failed to transition job %s to RUNNING: %v",
-			workerID, job.ID, err)
-		return
-	}
+	var lost atomic.Bool
+	heartbeatDone := make(chan struct{})
+	heartbeatStopped := make(chan struct{})
+	go func() {
+		defer close(heartbeatStopped)
+		ticker := time.NewTicker(p.heartbeatEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-heartbeatDone:
+				return
+			case <-ticker.C:
+				hbCtx, hbCancel := context.WithTimeout(context.Background(), recordTimeout)
+				alive, err := p.service.Heartbeat(hbCtx, job.ID, attempt, p.leaseDuration)
+				hbCancel()
+				if err != nil {
+					log.Printf("Heartbeat for job %s failed: %v", job.ID, err)
+					continue
+				}
+				if !alive {
+					lost.Store(true)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
 
-	// Get executor for this job type
-	exec, err := p.executors.Get(job.Type)
-	if err != nil {
-		log.Printf("Worker %d: no executor for job type '%s'", workerID, job.Type)
-		p.handleFailure(ctx, job, err, false)
-		return
-	}
-
-	// Execute the job
-	startTime := time.Now()
-	err = exec.Execute(ctx, job.Payload)
-	duration := time.Since(startTime)
-
+	started := time.Now()
+	execErr := p.run(ctx, job)
+	duration := time.Since(started)
+	close(heartbeatDone)
+	<-heartbeatStopped
 	p.metrics.JobDuration.Observe(duration.Seconds())
 
-	if err != nil {
-		log.Printf("Worker %d: job %s failed after %v: %v",
-			workerID, job.ID, duration, err)
-		var permErr *executor.PermanentError
-		retryable := !errors.As(err, &permErr)
-		p.handleFailure(ctx, job, err, retryable)
-	} else {
-		log.Printf("Worker %d: job %s succeeded in %v",
-			workerID, job.ID, duration)
-		p.handleSuccess(ctx, job)
-	}
-}
-
-// handleSuccess handles successful job execution.
-func (p *WorkerPool) handleSuccess(ctx context.Context, job *model.Job) {
-	if err := p.service.TransitionState(ctx, job.ID, state.SUCCEEDED); err != nil {
-		log.Printf("Failed to transition job %s to SUCCEEDED: %v", job.ID, err)
+	if lost.Load() {
+		log.Printf("Worker %d: job %s was cancelled or reassigned, result discarded", workerID, job.ID)
 		return
 	}
-	p.metrics.JobsSucceeded.Inc()
-}
 
-// handleFailure handles failed job execution.
-func (p *WorkerPool) handleFailure(ctx context.Context, job *model.Job, execErr error, retryable bool) {
-	if !retryable {
-		log.Printf("Job %s failed permanently: %v", job.ID, execErr)
-		if err := p.service.TransitionState(ctx, job.ID, state.FAILED); err != nil {
-			log.Printf("Failed to transition job %s to FAILED: %v", job.ID, err)
+	// The outcome gets its own context. The job's context may be the very
+	// thing that just expired.
+	recordCtx, cancelRecord := context.WithTimeout(context.Background(), recordTimeout)
+	defer cancelRecord()
+
+	if execErr == nil {
+		if err := p.service.CompleteJob(recordCtx, job.ID, attempt); err != nil {
+			log.Printf("Failed to record success of job %s: %v", job.ID, err)
 			return
 		}
-		p.metrics.JobsFailed.Inc()
+		log.Printf("Worker %d: job %s succeeded in %v", workerID, job.ID, duration)
+		p.metrics.JobsSucceeded.Inc()
 		return
 	}
 
-	// Retryable error
-	if err := p.service.HandleFailure(ctx, job.ID, execErr); err != nil {
-		log.Printf("Failed to handle job failure for %s: %v", job.ID, err)
-		return
-	}
-
-	// Check if retries are now exhausted
-	updatedJob, err := p.service.GetJob(ctx, job.ID)
+	log.Printf("Worker %d: job %s failed after %v: %v", workerID, job.ID, duration, execErr)
+	var permErr *executor.PermanentError
+	next, err := p.service.FailJob(recordCtx, job.ID, attempt, execErr, !errors.As(execErr, &permErr))
 	if err != nil {
-		log.Printf("Failed to get job %s after failure: %v", job.ID, err)
+		log.Printf("Failed to record failure of job %s: %v", job.ID, err)
 		return
 	}
-	if updatedJob.State == state.FAILED {
+	if next == state.FAILED {
 		p.metrics.JobsFailed.Inc()
 	}
+}
+
+// run calls the executor, turning a panic into a permanent failure.
+func (p *WorkerPool) run(ctx context.Context, job *model.Job) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("PANIC during job %s: %v", job.ID, r)
+			err = executor.NewPermanentError(fmt.Errorf("panic: %v", r))
+		}
+	}()
+	exec, err := p.executors.Get(job.Type)
+	if err != nil {
+		return executor.NewPermanentError(err)
+	}
+	return exec.Execute(ctx, job.Payload)
 }

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -21,6 +22,9 @@ type JobService struct {
 	retryConfig  RetryConfig
 	resolver     *dependency.Resolver
 	clock        clock
+	jobTypes     map[string]bool
+	// exec is nil for storage that cannot run jobs, such as test doubles.
+	exec repository.ExecutionRepository
 }
 
 type clock interface {
@@ -41,7 +45,9 @@ func NewJobService(
 	retryConfig RetryConfig,
 	resolver *dependency.Resolver,
 ) *JobService {
+	exec, _ := repo.(repository.ExecutionRepository)
 	return &JobService{
+		exec:         exec,
 		repo:         repo,
 		stateMachine: stateMachine,
 		idGenerator:  idGenerator,
@@ -51,73 +57,88 @@ func NewJobService(
 	}
 }
 
-// CreateJob creates a new job with initial state PENDING.
+var (
+	// ErrInvalidInput marks errors caused by the request, not by the server.
+	ErrInvalidInput = errors.New("invalid job request")
+	// ErrNotFound means there is no job with that ID.
+	ErrNotFound = errors.New("job not found")
+	// ErrNotCancellable means the job has already finished.
+	ErrNotCancellable = errors.New("job can no longer be cancelled")
+)
+
+// maxDependencies bounds how much work a single create request can cause.
+const maxDependencies = 50
+
+// SetJobTypes restricts creation to types that have an executor.
+func (s *JobService) SetJobTypes(types []string) {
+	s.jobTypes = make(map[string]bool, len(types))
+	for _, t := range types {
+		s.jobTypes[t] = true
+	}
+}
+
+// CreateJob creates a new job. It starts PENDING, or WAITING if any dependency
+// has not succeeded yet.
 func (s *JobService) CreateJob(ctx context.Context, ownerKeyID *string, jobType string, payload []byte, dependsOn []string) (*model.Job, error) {
-	// Validate input
 	if jobType == "" {
-		return nil, fmt.Errorf("job type is required")
+		return nil, fmt.Errorf("%w: job type is required", ErrInvalidInput)
 	}
-	// Validate payload is valid JSON
-	if len(payload) > 0 && !json.Valid(payload) {
-		return nil, fmt.Errorf("payload must be valid JSON")
+	if s.jobTypes != nil && !s.jobTypes[jobType] {
+		return nil, fmt.Errorf("%w: unknown job type %q", ErrInvalidInput, jobType)
 	}
-	if len(dependsOn) > 0 && s.resolver == nil {
-		return nil, fmt.Errorf("job dependencies are not configured")
+	if len(payload) == 0 {
+		payload = []byte("{}")
 	}
-	// Generate unique ID
-	id := s.idGenerator.Generate()
+	if !json.Valid(payload) {
+		return nil, fmt.Errorf("%w: payload must be valid JSON", ErrInvalidInput)
+	}
+	if len(dependsOn) > maxDependencies {
+		return nil, fmt.Errorf("%w: at most %d dependencies are allowed", ErrInvalidInput, maxDependencies)
+	}
+	parents := unique(dependsOn)
 
-	// Jobs with dependencies start in WAITING state.
-	// Jobs without dependencies start in PENDING state (ready immediately).
-	initialState := state.PENDING
-	if len(dependsOn) > 0 {
-		initialState = state.WAITING
-	}
-
-	// Create job
 	job := &model.Job{
-		ID:          id,
+		ID:          s.idGenerator.Generate(),
 		Type:        jobType,
 		Payload:     payload,
-		State:       initialState,
+		State:       state.PENDING,
 		Attempt:     1,
 		MaxAttempts: 3,
 		CreatedAt:   s.clock.Now(),
 		OwnerKeyID:  ownerKeyID,
 	}
-	// Validate job
 	if err := job.Validate(); err != nil {
-		return nil, fmt.Errorf("job validation failed: %w", err)
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	// Save to repository
-	if err := s.repo.Create(ctx, job); err != nil {
+
+	if len(parents) == 0 {
+		if err := s.repo.Create(ctx, job); err != nil {
+			return nil, fmt.Errorf("failed to create job: %w", err)
+		}
+		return job, nil
+	}
+
+	err := s.repo.CreateWithParents(ctx, job, parents)
+	if errors.Is(err, repository.ErrParentNotFound) || errors.Is(err, repository.ErrParentDead) {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("failed to create job: %w", err)
 	}
-
-	// Register dependencies (includes cycle detection)
-	if len(dependsOn) > 0 {
-		if err := s.resolver.AddDependencies(ctx, job.ID, dependsOn); err != nil {
-			// Dependency registration failed - delete the job we just created
-			// to avoid orphaned WAITING jobs in the database
-			_ = s.repo.Delete(ctx, job.ID)
-			return nil, fmt.Errorf("failed to register dependencies: %w", err)
-		}
-		if err := s.resolver.ActivateIfReady(ctx, job.ID); err != nil {
-			_ = s.repo.Delete(ctx, job.ID)
-			return nil, fmt.Errorf("failed to activate dependency job: %w", err)
-		}
-		persistedJob, err := s.repo.GetByID(ctx, job.ID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to reload dependency job: %w", err)
-		}
-		if persistedJob == nil {
-			return nil, fmt.Errorf("dependency job disappeared after creation: %s", job.ID)
-		}
-		job.State = persistedJob.State
-		job.DependsOn = append([]string(nil), dependsOn...)
-	}
-
+	job.DependsOn = parents
 	return job, nil
+}
+
+func unique(ids []string) []string {
+	seen := make(map[string]bool, len(ids))
+	var out []string
+	for _, id := range ids {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // GetJob retrieves a job by ID.
@@ -126,14 +147,12 @@ func (s *JobService) GetJob(ctx context.Context, id string) (*model.Job, error) 
 	if err != nil {
 		return nil, fmt.Errorf("failed to get job: %w", err)
 	}
-
 	if job == nil {
-		return nil, fmt.Errorf("job not found: %s", id)
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
 	if err := s.populateDependencies(ctx, job); err != nil {
 		return nil, err
 	}
-
 	return job, nil
 }
 
@@ -151,10 +170,8 @@ func (s *JobService) ListJobsByState(ctx context.Context, jobState state.State, 
 	if err != nil {
 		return nil, fmt.Errorf("failed to list jobs: %w", err)
 	}
-	for _, job := range jobs {
-		if err := s.populateDependencies(ctx, job); err != nil {
-			return nil, err
-		}
+	if err := s.populateMany(ctx, jobs); err != nil {
+		return nil, err
 	}
 
 	return jobs, nil
@@ -170,10 +187,8 @@ func (s *JobService) ListJobsByStateAndOwner(ctx context.Context, jobState state
 	if err != nil {
 		return nil, fmt.Errorf("failed to list jobs: %w", err)
 	}
-	for _, job := range jobs {
-		if err := s.populateDependencies(ctx, job); err != nil {
-			return nil, err
-		}
+	if err := s.populateMany(ctx, jobs); err != nil {
+		return nil, err
 	}
 
 	return jobs, nil
@@ -300,7 +315,7 @@ func (s *JobService) CancelJob(ctx context.Context, id string) error {
 
 	// Check if job is already terminal
 	if job.IsTerminal() {
-		return fmt.Errorf("cannot cancel job in terminal state: %s", job.State)
+		return fmt.Errorf("%w: it is %s", ErrNotCancellable, job.State)
 	}
 
 	// Validate transition to CANCELLED
@@ -319,6 +334,12 @@ func (s *JobService) CancelJob(ctx context.Context, id string) error {
 		return fmt.Errorf("failed to cancel job: %w", err)
 	}
 
+	// Anything waiting on this job can now never run.
+	if s.resolver != nil {
+		if err := s.resolver.OnJobFailed(ctx, id); err != nil {
+			return fmt.Errorf("cancel dependent jobs: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -332,5 +353,23 @@ func (s *JobService) populateDependencies(ctx context.Context, job *model.Job) e
 		return fmt.Errorf("failed to load job dependencies: %w", err)
 	}
 	job.DependsOn = parents
+	return nil
+}
+
+func (s *JobService) populateMany(ctx context.Context, jobs []*model.Job) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+	ids := make([]string, len(jobs))
+	for i, job := range jobs {
+		ids[i] = job.ID
+	}
+	parents, err := s.repo.ParentsOf(ctx, ids)
+	if err != nil {
+		return fmt.Errorf("failed to load job dependencies: %w", err)
+	}
+	for _, job := range jobs {
+		job.DependsOn = parents[job.ID]
+	}
 	return nil
 }

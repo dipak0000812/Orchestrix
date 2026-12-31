@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/dipak0000812/orchestrix/internal/job/model"
@@ -29,6 +29,14 @@ func NewPostgresJobRepository(pool *pgxpool.Pool) *PostgresJobRepository {
 
 // Create inserts a new job into the database.
 func (r *PostgresJobRepository) Create(ctx context.Context, job *model.Job) error {
+	return insertJob(ctx, r.pool, job)
+}
+
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+func insertJob(ctx context.Context, db execer, job *model.Job) error {
 	query := `
 		INSERT INTO jobs (
 			id, type, payload, state, attempt, max_attempts, last_error,
@@ -39,7 +47,7 @@ func (r *PostgresJobRepository) Create(ctx context.Context, job *model.Job) erro
 		)
 	`
 
-	_, err := r.pool.Exec(
+	_, err := db.Exec(
 		ctx,
 		query,
 		job.ID,
@@ -56,11 +64,9 @@ func (r *PostgresJobRepository) Create(ctx context.Context, job *model.Job) erro
 		job.CompletedAt,
 		job.OwnerKeyID,
 	)
-
 	if err != nil {
 		return fmt.Errorf("failed to create job: %w", err)
 	}
-
 	return nil
 }
 
@@ -348,159 +354,77 @@ func (r *PostgresJobRepository) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
-// ClaimPendingJobs atomically claims pending jobs by locking and transitioning them to SCHEDULED.
-// This prevents race conditions when multiple schedulers are running.
-// ClaimPendingJobs atomically claims pending and retrying jobs by locking and transitioning them to SCHEDULED.
-// This prevents race conditions when multiple schedulers are running.
+// claimSQL claims runnable jobs in one statement, taking turns between API keys.
+//
+// ready reads at most $1 PENDING and $1 RETRYING jobs per key through
+// (owner_key_id, state, created_at), so the cost grows with the number of keys,
+// not with the size of the backlog. picked orders them by their position within
+// their own key, which is what stops one large backlog from blocking others.
+// SKIP LOCKED lets several schedulers claim at once without taking the same row.
+const claimSQL = `
+WITH ready AS (
+	SELECT c.id, c.created_at, c.turn
+	FROM api_keys k
+	CROSS JOIN LATERAL (
+		SELECT q.id, q.created_at, row_number() OVER (ORDER BY q.created_at, q.id) AS turn
+		FROM (
+			(SELECT id, created_at FROM jobs
+			  WHERE owner_key_id = k.id AND state = 'PENDING'
+			  ORDER BY created_at LIMIT $1)
+			UNION ALL
+			(SELECT id, created_at FROM jobs
+			  WHERE owner_key_id = k.id AND state = 'RETRYING' AND next_run_at <= now()
+			  ORDER BY created_at LIMIT $1)
+		) q
+	) c
+	WHERE c.turn <= $1
+	UNION ALL
+	(SELECT id, created_at, row_number() OVER (ORDER BY created_at, id)
+	   FROM jobs
+	  WHERE owner_key_id IS NULL
+	    AND (state = 'PENDING' OR (state = 'RETRYING' AND next_run_at <= now()))
+	  ORDER BY created_at LIMIT $1)
+),
+picked AS MATERIALIZED (
+	SELECT j.id
+	FROM jobs j
+	JOIN ready r ON r.id = j.id
+	WHERE j.state = 'PENDING' OR (j.state = 'RETRYING' AND j.next_run_at <= now())
+	ORDER BY r.turn, r.created_at, r.id
+	LIMIT $1
+	FOR UPDATE OF j SKIP LOCKED
+)
+UPDATE jobs SET state = 'SCHEDULED', scheduled_at = now(), next_run_at = NULL
+FROM picked
+WHERE jobs.id = picked.id
+RETURNING jobs.id, jobs.type, jobs.payload, jobs.state, jobs.attempt, jobs.max_attempts,
+	jobs.last_error, jobs.next_run_at, jobs.created_at, jobs.scheduled_at,
+	jobs.started_at, jobs.completed_at, jobs.owner_key_id`
+
+// ClaimPendingJobs moves up to limit runnable jobs to SCHEDULED and returns them.
 func (r *PostgresJobRepository) ClaimPendingJobs(ctx context.Context, limit int) ([]*model.Job, error) {
-	// Start a transaction - critical for holding the lock
-	tx, err := r.pool.Begin(ctx)
+	rows, err := r.pool.Query(ctx, claimSQL, limit)
 	if err != nil {
-		return nil, fmt.Errorf("failed to begin transaction: %w", err)
+		return nil, fmt.Errorf("claim jobs: %w", err)
 	}
-	defer func() {
-		// Rollback if we don't commit. pgx.ErrTxClosed is expected here on
-		// the success path (the transaction was already committed), so it's
-		// not logged; any other error means the rollback itself failed.
-		if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
-			log.Printf("ClaimPendingJobs: failed to rollback transaction: %v", rbErr)
+	defer rows.Close()
+
+	jobs := []*model.Job{}
+	for rows.Next() {
+		job := &model.Job{}
+		if err := rows.Scan(
+			&job.ID, &job.Type, &job.Payload, &job.State, &job.Attempt,
+			&job.MaxAttempts, &job.LastError, &job.NextRunAt, &job.CreatedAt,
+			&job.ScheduledAt, &job.StartedAt, &job.CompletedAt, &job.OwnerKeyID,
+		); err != nil {
+			return nil, fmt.Errorf("scan claimed job: %w", err)
 		}
-	}()
-
-	// Query with FOR UPDATE SKIP LOCKED to prevent race conditions.
-	// PENDING jobs are immediately runnable. RETRYING jobs become runnable
-	// only after their persisted retry deadline, evaluated by PostgreSQL's
-	// clock.
-	//
-	// This runs as two separate queries (not a single `WHERE state = $1
-	// OR (state = $2 AND next_run_at <= NOW())` clause, and not a SQL
-	// UNION) merged in application code. Two things were tried and ruled
-	// out empirically before landing here:
-	//
-	//  1. The original single-clause OR: measured at 321.8ms against a
-	//     realistic 1M-row table (990k old completed jobs + 10k recent
-	//     pending ones). The planner could not use the composite
-	//     (state, created_at) index for an OR across two different state
-	//     values combined with a global ORDER BY, so it fell back to
-	//     scanning idx_jobs_created_at from the oldest row forward,
-	//     filtering out all 990,000 non-matching historical rows before
-	//     finding the 10 pending ones.
-	//  2. A SQL UNION ALL of two independently-indexed branches, each
-	//     with its own FOR UPDATE SKIP LOCKED: Postgres rejects this
-	//     outright ("FOR UPDATE is not allowed with UNION/INTERSECT/
-	//     EXCEPT"), even with the FOR UPDATE nested inside each branch's
-	//     subquery.
-	//
-	// So: two plain, separately-executed `WHERE state = X ORDER BY
-	// created_at LIMIT $N FOR UPDATE SKIP LOCKED` queries, each of which
-	// the planner *can* satisfy directly from an index (confirmed via
-	// EXPLAIN ANALYZE: 0.075ms for the equivalent single-state lookup at
-	// the same 1M-row scale). Results are merged, sorted, and truncated
-	// to `limit` below. Any locked-but-unselected rows from the union of
-	// up to 2*limit candidates are simply not included in the UPDATE
-	// further down, so their lock is released, unmodified, at commit.
-	pendingQuery := `
-		SELECT
-			id, type, payload, state, attempt, max_attempts, last_error,
-			next_run_at, created_at, scheduled_at, started_at, completed_at
-		FROM jobs
-		WHERE state = $1
-		ORDER BY created_at ASC
-		LIMIT $2
-		FOR UPDATE SKIP LOCKED
-	`
-	retryingQuery := `
-		SELECT
-			id, type, payload, state, attempt, max_attempts, last_error,
-			next_run_at, created_at, scheduled_at, started_at, completed_at
-		FROM jobs
-		WHERE state = $1 AND next_run_at <= NOW()
-		ORDER BY created_at ASC
-		LIMIT $2
-		FOR UPDATE SKIP LOCKED
-	`
-
-	var candidates []*model.Job
-	for _, q := range []struct {
-		sql   string
-		state state.State
-	}{
-		{pendingQuery, state.PENDING},
-		{retryingQuery, state.RETRYING},
-	} {
-		rows, err := tx.Query(ctx, q.sql, q.state, limit)
-		if err != nil {
-			return nil, fmt.Errorf("failed to query %s jobs: %w", q.state, err)
-		}
-		for rows.Next() {
-			job := &model.Job{}
-			if err := rows.Scan(
-				&job.ID, &job.Type, &job.Payload, &job.State, &job.Attempt,
-				&job.MaxAttempts, &job.LastError, &job.NextRunAt, &job.CreatedAt,
-				&job.ScheduledAt, &job.StartedAt, &job.CompletedAt,
-			); err != nil {
-				rows.Close()
-				return nil, fmt.Errorf("failed to scan job: %w", err)
-			}
-			candidates = append(candidates, job)
-		}
-		rowsErr := rows.Err()
-		rows.Close()
-		if rowsErr != nil {
-			return nil, fmt.Errorf("error iterating %s rows: %w", q.state, rowsErr)
-		}
+		jobs = append(jobs, job)
 	}
-
-	// Merge the two independently-fetched (and already individually
-	// created_at-ordered) result sets, then keep only the oldest `limit`
-	// overall -- this is the step that would otherwise have needed the
-	// SQL-level UNION + ORDER BY + LIMIT that isn't compatible with
-	// FOR UPDATE.
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].CreatedAt.Before(candidates[j].CreatedAt)
-	})
-	if len(candidates) > limit {
-		candidates = candidates[:limit]
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("claim jobs: %w", err)
 	}
-	jobs := candidates
-
-	// Collect the IDs of the jobs we're actually claiming (as opposed to
-	// any extra locked-but-unselected candidates from the merge above).
-	var jobIDs []string
-	for _, job := range jobs {
-		jobIDs = append(jobIDs, job.ID)
-	}
-
-	// If no jobs found, return empty slice (not an error)
-	if len(jobs) == 0 {
-		return []*model.Job{}, nil
-	}
-
-	// Update all claimed jobs to SCHEDULED state in a single query
-	updateQuery := `
-		UPDATE jobs
-		SET state = $1, scheduled_at = $2, next_run_at = NULL
-		WHERE id = ANY($3)
-	`
-
-	now := time.Now()
-	_, err = tx.Exec(ctx, updateQuery, state.SCHEDULED, now, jobIDs)
-	if err != nil {
-		return nil, fmt.Errorf("failed to update jobs to SCHEDULED: %w", err)
-	}
-
-	// Commit the transaction - this releases the locks
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("failed to commit transaction: %w", err)
-	}
-
-	// Update the in-memory job objects to reflect the new state
-	for _, job := range jobs {
-		job.State = state.SCHEDULED
-		job.ScheduledAt = &now
-		job.NextRunAt = nil
-	}
-
+	sort.Slice(jobs, func(i, j int) bool { return jobs[i].CreatedAt.Before(jobs[j].CreatedAt) })
 	return jobs, nil
 }
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/dipak0000812/orchestrix/internal/job/dependency"
 	"github.com/dipak0000812/orchestrix/internal/job/model"
+	"github.com/dipak0000812/orchestrix/internal/job/repository"
 	"github.com/dipak0000812/orchestrix/internal/job/state"
 )
 
@@ -154,6 +155,38 @@ func (r *mockRepository) ListByStateAndOwner(ctx context.Context, jobState state
 		}
 	}
 	return jobs, nil
+}
+
+func (r *mockRepository) CreateWithParents(ctx context.Context, job *model.Job, parentIDs []string) error {
+	job.State = state.PENDING
+	for _, id := range parentIDs {
+		parent, ok := r.jobs[id]
+		if !ok {
+			return repository.ErrParentNotFound
+		}
+		switch parent.State {
+		case state.FAILED, state.CANCELLED:
+			return repository.ErrParentDead
+		case state.SUCCEEDED:
+		default:
+			job.State = state.WAITING
+		}
+	}
+	if err := r.Create(ctx, job); err != nil {
+		return err
+	}
+	for _, id := range parentIDs {
+		_ = r.AddDependency(ctx, id, job.ID)
+	}
+	return nil
+}
+
+func (r *mockRepository) ParentsOf(_ context.Context, ids []string) (map[string][]string, error) {
+	out := make(map[string][]string)
+	for _, id := range ids {
+		out[id] = append([]string(nil), r.parents[id]...)
+	}
+	return out, nil
 }
 
 func (r *mockRepository) Delete(ctx context.Context, id string) error {

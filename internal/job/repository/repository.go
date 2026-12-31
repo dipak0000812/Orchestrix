@@ -53,6 +53,14 @@ type JobRepository interface {
 	// It is the write-side guard for lifecycle transitions and cancellation.
 	UpdateIfState(ctx context.Context, job *model.Job, expectedState state.State) error
 
+	// CreateWithParents saves a job and its dependencies atomically. It sets
+	// job.State to PENDING or WAITING and fails with ErrParentNotFound or
+	// ErrParentDead.
+	CreateWithParents(ctx context.Context, job *model.Job, parentIDs []string) error
+
+	// ParentsOf returns the dependencies of several jobs at once.
+	ParentsOf(ctx context.Context, childIDs []string) (map[string][]string, error)
+
 	// Delete removes a job from the repository (soft delete in production).
 	// Mainly for testing and cleanup. Production might use soft deletes instead.
 	Delete(ctx context.Context, id string) error

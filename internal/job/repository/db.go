@@ -3,6 +3,9 @@ package repository
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -30,15 +33,15 @@ func NewConnectionPool(ctx context.Context, cfg DBConfig) (*pgxpool.Pool, error)
 	if cfg.DatabaseURL != "" {
 		dsn = cfg.DatabaseURL
 	} else {
-		dsn = fmt.Sprintf(
-			"postgres://%s:%s@%s:%d/%s?sslmode=%s",
-			cfg.User,
-			cfg.Password,
-			cfg.Host,
-			cfg.Port,
-			cfg.Database,
-			cfg.SSLMode,
-		)
+		// url.UserPassword escapes characters such as @ and / in credentials.
+		u := url.URL{
+			Scheme:   "postgres",
+			User:     url.UserPassword(cfg.User, cfg.Password),
+			Host:     net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)),
+			Path:     "/" + cfg.Database,
+			RawQuery: url.Values{"sslmode": {cfg.SSLMode}}.Encode(),
+		}
+		dsn = u.String()
 	}
 
 	// Parse connection string and configure pool
