@@ -103,6 +103,7 @@ func main() {
 	executors.Register("demo_job", executor.NewDemoExecutor(1*time.Second))
 	executors.Register("http_webhook", executor.NewSSRFSafeWebhookExecutor(10*time.Second))
 	executors.Register("compute_checksum", executor.NewChecksumExecutor())
+	jobService.SetJobTypes(executors.Types())
 	log.Println("Registered executors: demo_job, http_webhook, compute_checksum")
 
 	// The queue holds no more than the workers can start next. Everything else
@@ -148,6 +149,7 @@ func main() {
 
 	handler := api.NewHandler(jobService, m)
 	handler.SetDemoKey(demoKey)
+	handler.SetReadinessCheck(pool.Ping)
 
 	router := http.NewServeMux()
 	router.HandleFunc("GET /", handler.Root)
@@ -155,9 +157,16 @@ func main() {
 	router.HandleFunc("GET /api/v1/jobs/{id}", handler.GetJob)
 	router.HandleFunc("GET /api/v1/jobs", handler.ListJobs)
 	router.HandleFunc("DELETE /api/v1/jobs/{id}", handler.CancelJob)
-	router.HandleFunc("GET /health", handler.Health)
+	router.HandleFunc("GET /health", handler.Ready)
 	router.HandleFunc("GET /healthz", handler.Health)
-	router.Handle("GET /metrics", api.AdminOnly(promhttp.Handler()))
+	// Queue depth is read when scraped, so it costs nothing otherwise.
+	exporter := promhttp.Handler()
+	router.Handle("GET /metrics", api.AdminOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if n, err := jobService.QueuedCount(r.Context()); err == nil {
+			m.QueueDepth.Set(float64(n))
+		}
+		exporter.ServeHTTP(w, r)
+	})))
 
 	exemptFromAuth := map[string]bool{
 		"/":        true,
@@ -174,7 +183,8 @@ func main() {
 	authed := auth.Middleware(keyRepo, exemptFromAuth, auth.WithFailureLimit(func(r *http.Request) bool {
 		return authFailures.Allow(api.ClientIP(r, proxyHops))
 	}))(rateLimited)
-	bodyLimited := api.MaxBodySizeMiddleware(maxRequestBodyBytes)(authed)
+	counted := api.CountRequests(router, m.HTTPRequests)(authed)
+	bodyLimited := api.MaxBodySizeMiddleware(maxRequestBodyBytes)(counted)
 
 	port := cfg.Server.Port
 	if envPort := os.Getenv("PORT"); envPort != "" {

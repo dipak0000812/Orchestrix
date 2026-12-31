@@ -4,7 +4,7 @@ services:
     runtime: docker
     plan: free # Free tier: spins down after ~15 min idle; background workers pause while asleep
     region: oregon
-    healthCheckPath: /health
+    healthCheckPath: /healthz # liveness; /health also checks the database
     dockerfilePath: Dockerfile
     dockerContext: .
     envVars:
