@@ -1,11 +1,9 @@
 module github.com/dipak0000812/orchestrix
 
-go 1.24.0
-
-toolchain go1.24.12
+go 1.25.0
 
 require (
-	github.com/jackc/pgx/v5 v5.8.0
+	github.com/jackc/pgx/v5 v5.9.2
 	github.com/oklog/ulid/v2 v2.1.1
 	github.com/prometheus/client_golang v1.23.2
 	gopkg.in/yaml.v3 v3.0.1
