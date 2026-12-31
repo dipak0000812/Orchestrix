@@ -1,13 +1,26 @@
 #!/bin/sh
 set -e
 
+# Percent-encode a value so that characters like @ or / are safe inside a URL.
+urlencode() {
+  s="$1"
+  while [ -n "$s" ]; do
+    c="${s%"${s#?}"}"
+    s="${s#?}"
+    case "$c" in
+      [a-zA-Z0-9.~_-]) printf '%s' "$c" ;;
+      *) printf '%%%02X' "'$c" ;;
+    esac
+  done
+}
+
 # If DATABASE_URL is not set, assemble it from individual DB_* environment variables
 if [ -z "$DATABASE_URL" ] && [ -n "$DB_HOST" ]; then
   DB_SSLMODE="${DB_SSLMODE:-disable}"
   DB_PORT="${DB_PORT:-5432}"
   DB_USER="${DB_USER:-orchestrix}"
   DB_NAME="${DB_NAME:-orchestrix_dev}"
-  export DATABASE_URL="postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}/${DB_NAME}?sslmode=${DB_SSLMODE}"
+  export DATABASE_URL="postgres://$(urlencode "$DB_USER"):$(urlencode "$DB_PASSWORD")@${DB_HOST}:${DB_PORT}/${DB_NAME}?sslmode=${DB_SSLMODE}"
 fi
 
 # Run database migrations if enabled (default true) and DATABASE_URL is present

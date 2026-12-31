@@ -1,6 +1,10 @@
 package api
 
-import "net/http"
+import (
+	"net/http"
+
+	"github.com/dipak0000812/orchestrix/internal/auth"
+)
 
 // MaxBodySizeMiddleware wraps every request body in http.MaxBytesReader,
 // so a caller can't force the server to buffer an unbounded amount of
@@ -20,4 +24,15 @@ func MaxBodySizeMiddleware(maxBytes int64) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// AdminOnly refuses the public demo key.
+func AdminOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if auth.IsDemoKey(r.Context()) {
+			respondError(w, http.StatusForbidden, "the demo key cannot access this endpoint")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }

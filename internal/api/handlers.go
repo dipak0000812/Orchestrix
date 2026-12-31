@@ -194,7 +194,7 @@ func (h *Handler) Root(w http.ResponseWriter, r *http.Request) {
 
 	demoKey := h.demoKey
 	if demoKey == "" {
-		demoKey = "orx_demo_reviewer_2026"
+		demoKey = "YOUR_API_KEY"
 	}
 
 	if strings.Contains(r.Header.Get("Accept"), "text/html") {

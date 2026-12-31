@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -38,7 +39,7 @@ var allowedWebhookSchemes = map[string]bool{
 func validateWebhookURL(rawURL string) (*url.URL, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid URL: %w", err)
+		return nil, fmt.Errorf("invalid URL: %w", safeError(err))
 	}
 	if !allowedWebhookSchemes[u.Scheme] {
 		return nil, fmt.Errorf("scheme %q is not allowed (only http/https)", u.Scheme)
@@ -49,6 +50,26 @@ func validateWebhookURL(rawURL string) (*url.URL, error) {
 	return u, nil
 }
 
+// reservedNets lists ranges the net.IP helpers do not cover. Some host cloud
+// metadata services; others embed an IPv4 address inside an IPv6 one.
+var reservedNets = parseCIDRs(
+	"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.88.99.0/24",
+	"198.18.0.0/15", "240.0.0.0/4",
+	"64:ff9b::/96", "64:ff9b:1::/48", "100::/64", "2001::/32", "2002::/16",
+)
+
+func parseCIDRs(cidrs ...string) []*net.IPNet {
+	nets := make([]*net.IPNet, len(cidrs))
+	for i, c := range cidrs {
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			panic(err)
+		}
+		nets[i] = n
+	}
+	return nets
+}
+
 // isBlockedIP reports whether ip falls in a range that must never be
 // reachable from a webhook job: loopback, RFC1918/ULA private ranges,
 // link-local (this is what covers cloud metadata endpoints like
@@ -56,6 +77,11 @@ func validateWebhookURL(rawURL string) (*url.URL, error) {
 // range-check methods correctly handle IPv4-mapped IPv6 addresses
 // (e.g. ::ffff:127.0.0.1), so this isn't bypassable by that encoding.
 func isBlockedIP(ip net.IP) bool {
+	for _, n := range reservedNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
 	return ip.IsLoopback() ||
 		ip.IsPrivate() ||
 		ip.IsLinkLocalUnicast() ||
@@ -111,5 +137,21 @@ func safeDialContext(ctx context.Context, network, addr string) (net.Conn, error
 func newSSRFSafeTransport() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DialContext = safeDialContext
+	// Through a proxy, the dial check would see the proxy and not the target.
+	transport.Proxy = nil
 	return transport
+}
+
+// safeError cuts URLs inside errors down to scheme and host. Webhook secrets
+// usually sit in the path or query, and these errors are logged and stored.
+func safeError(err error) error {
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+	origin := "<url>"
+	if u, perr := url.Parse(urlErr.URL); perr == nil && u.Host != "" {
+		origin = u.Scheme + "://" + u.Host
+	}
+	return fmt.Errorf("%s %s: %w", urlErr.Op, origin, urlErr.Err)
 }

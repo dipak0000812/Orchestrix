@@ -57,6 +57,8 @@ services:
       DB_NAME: orchestrix_dev
       DB_SSLMODE: disable
       CONFIG_PATH: /app/configs/base.yaml
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-}
+      DEMO_API_KEY: ${DEMO_API_KEY:-}
     ports:
       - "8080:8080"
 

@@ -33,6 +33,7 @@ import (
 const (
 	maxRequestBodyBytes = 1 << 20 // 1 MiB
 	knownDevPassword    = "orchestrix_dev_password"
+	demoKeyName         = "demo-reviewer"
 )
 
 func main() {
@@ -92,7 +93,8 @@ func main() {
 	jobService := service.NewJobService(repo, stateMachine, idGen, retryConfig, resolver)
 
 	keyRepo := auth.NewKeyRepository(pool)
-	demoKey := getEnv("DEMO_API_KEY", "orx_demo_reviewer_2026")
+	// The public demo key is opt-in.
+	demoKey := os.Getenv("DEMO_API_KEY")
 	if err := bootstrapAPIKey(context.Background(), keyRepo, demoKey); err != nil {
 		log.Fatalf("Failed to bootstrap API key: %v", err)
 	}
@@ -137,8 +139,12 @@ func main() {
 	workers.Start()
 	sched.Start()
 
-	rateLimiter := api.NewRateLimiter(120, 30) // 120 req/min, burst 30 per IP/Key
+	proxyHops := getEnvInt("TRUSTED_PROXY_HOPS", 0)
+	rateLimiter := api.NewRateLimiter(120, 30) // per API key, or per IP on public routes
+	rateLimiter.SetTrustedProxyHops(proxyHops)
 	defer rateLimiter.Stop()
+	authFailures := api.NewRateLimiter(12, 10) // failed logins per IP
+	defer authFailures.Stop()
 
 	handler := api.NewHandler(jobService, m)
 	handler.SetDemoKey(demoKey)
@@ -151,13 +157,12 @@ func main() {
 	router.HandleFunc("DELETE /api/v1/jobs/{id}", handler.CancelJob)
 	router.HandleFunc("GET /health", handler.Health)
 	router.HandleFunc("GET /healthz", handler.Health)
-	router.Handle("GET /metrics", promhttp.Handler())
+	router.Handle("GET /metrics", api.AdminOnly(promhttp.Handler()))
 
 	exemptFromAuth := map[string]bool{
 		"/":        true,
 		"/health":  true,
 		"/healthz": true,
-		"/metrics": true,
 	}
 
 	exemptFromRateLimit := map[string]bool{
@@ -165,9 +170,11 @@ func main() {
 		"/healthz": true,
 	}
 
-	authedRouter := auth.Middleware(keyRepo, exemptFromAuth)(router)
-	rateLimited := rateLimiter.Middleware(exemptFromRateLimit)(authedRouter)
-	bodyLimited := api.MaxBodySizeMiddleware(maxRequestBodyBytes)(rateLimited)
+	rateLimited := rateLimiter.Middleware(exemptFromRateLimit)(router)
+	authed := auth.Middleware(keyRepo, exemptFromAuth, auth.WithFailureLimit(func(r *http.Request) bool {
+		return authFailures.Allow(api.ClientIP(r, proxyHops))
+	}))(rateLimited)
+	bodyLimited := api.MaxBodySizeMiddleware(maxRequestBodyBytes)(authed)
 
 	port := cfg.Server.Port
 	if envPort := os.Getenv("PORT"); envPort != "" {
@@ -178,6 +185,11 @@ func main() {
 	server := &http.Server{
 		Addr:    ":" + strconv.Itoa(port),
 		Handler: bodyLimited,
+		// Without these a silent or very slow client keeps its connection forever.
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {
@@ -247,37 +259,32 @@ func bootstrapAPIKey(ctx context.Context, keyRepo *auth.KeyRepository, demoKey s
 			log.Println("Registered API key from ADMIN_API_KEY environment variable")
 		}
 	} else {
-		// If no keys exist at all, generate an initial admin key
+		// A generated key could only be handed over through the logs, so ask
+		// for one instead.
 		count, err := keyRepo.Count(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to check existing api keys: %w", err)
 		}
 		if count == 0 {
-			generated, err := auth.GenerateAPIKey()
-			if err != nil {
-				return fmt.Errorf("failed to generate bootstrap api key: %w", err)
-			}
-			if err := keyRepo.Create(ctx, generated.ID, generated.Hash, "admin-bootstrap (generated)"); err != nil {
-				return err
-			}
-			log.Println("=======================================================================")
-			log.Println("Generated initial API key:")
-			log.Printf("  %s", generated.Plaintext)
-			log.Println("Pass this key as: Authorization: Bearer <key>")
-			log.Println("=======================================================================")
+			log.Println("No API keys exist. Set ADMIN_API_KEY and restart to create one.")
 		}
 	}
 
-	// 2. Always ensure the public demo key exists so reviewers can test immediately
-	if demoKey != "" {
-		if _, err := keyRepo.LookupByHash(ctx, auth.HashKey(demoKey)); errors.Is(err, auth.ErrKeyNotFound) {
-			id := ulid.MustNew(ulid.Timestamp(time.Now()), ulid.Monotonic(cryptorand.Reader, 0)).String()
-			if err := keyRepo.Create(ctx, id, auth.HashKey(demoKey), "demo-reviewer"); err != nil {
-				return fmt.Errorf("failed to register demo key: %w", err)
-			}
-			log.Printf("Registered public demo API key: %s (name: demo-reviewer)", demoKey)
+	// 2. The demo key exists only while DEMO_API_KEY is set.
+	if demoKey == "" {
+		revoked, err := keyRepo.RevokeByName(ctx, demoKeyName)
+		if err != nil {
+			return err
 		}
+		if revoked > 0 {
+			log.Println("Revoked the public demo key because DEMO_API_KEY is not set")
+		}
+		return nil
 	}
-
+	id := ulid.MustNew(ulid.Timestamp(time.Now()), ulid.Monotonic(cryptorand.Reader, 0)).String()
+	if err := keyRepo.EnsureDemoKey(ctx, id, auth.HashKey(demoKey), demoKeyName); err != nil {
+		return err
+	}
+	log.Println("Public demo key is enabled")
 	return nil
 }
