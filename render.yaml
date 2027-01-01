@@ -4,7 +4,7 @@ services:
     runtime: docker
     plan: free # Free tier: spins down after ~15 min idle; background workers pause while asleep
     region: oregon
-    healthCheckPath: /health
+    healthCheckPath: /healthz # liveness; /health also checks the database
     dockerfilePath: Dockerfile
     dockerContext: .
     envVars:
@@ -15,6 +15,9 @@ services:
         sync: false
       - key: ADMIN_API_KEY
         generateValue: true
+      # Public key for reviewers. Remove it to switch the demo off.
+      - key: DEMO_API_KEY
+        value: orx_demo_reviewer_2026
       - key: CONFIG_PATH
         value: /app/configs/base.yaml
       - key: RUN_MIGRATIONS

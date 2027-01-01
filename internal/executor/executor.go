@@ -45,3 +45,12 @@ func (r *ExecutorRegistry) Has(jobType string) bool {
 	_, exists := r.executors[jobType]
 	return exists
 }
+
+// Types lists the registered job types.
+func (r *ExecutorRegistry) Types() []string {
+	types := make([]string, 0, len(r.executors))
+	for t := range r.executors {
+		types = append(types, t)
+	}
+	return types
+}

@@ -23,6 +23,7 @@ type RateLimiter struct {
 	refillRate  float64 // tokens per second
 	cleanTicker *time.Ticker
 	stopCleanup chan struct{}
+	trustedHops int
 }
 
 // NewRateLimiter creates a RateLimiter with the specified requests-per-minute and burst capacity.
@@ -102,7 +103,14 @@ func (rl *RateLimiter) Middleware(exemptPaths map[string]bool) func(http.Handler
 				return
 			}
 
-			clientKey := extractClientKey(r)
+			// Runs after authentication, so a key ID here is a verified one.
+			// Anything else is limited by network address.
+			var clientKey string
+			if id, ok := auth.CallerKeyID(r.Context()); ok {
+				clientKey = "key:" + id
+			} else {
+				clientKey = "ip:" + ClientIP(r, rl.trustedHops)
+			}
 			if !rl.Allow(clientKey) {
 				w.Header().Set("Retry-After", "5")
 				w.Header().Set("Content-Type", "application/json")
@@ -116,26 +124,25 @@ func (rl *RateLimiter) Middleware(exemptPaths map[string]bool) func(http.Handler
 	}
 }
 
-func extractClientKey(r *http.Request) string {
-	authHeader := r.Header.Get("Authorization")
-	if strings.HasPrefix(authHeader, "Bearer ") {
-		key := strings.TrimPrefix(authHeader, "Bearer ")
-		if key != "" {
-			return "key:" + auth.HashKey(key)
+// SetTrustedProxyHops says how many reverse proxies sit in front of the server.
+func (rl *RateLimiter) SetTrustedProxyHops(n int) {
+	rl.trustedHops = n
+}
+
+// ClientIP returns the address to limit by. The client can write anything into
+// X-Forwarded-For, so only the entry added by our own outermost proxy counts.
+func ClientIP(r *http.Request, trustedHops int) string {
+	if trustedHops > 0 {
+		parts := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+		if i := len(parts) - trustedHops; i >= 0 {
+			if ip := strings.TrimSpace(parts[i]); ip != "" {
+				return ip
+			}
 		}
 	}
-
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		return "ip:" + strings.TrimSpace(parts[0])
-	}
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		return "ip:" + strings.TrimSpace(xri)
-	}
-
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return "ip:" + host
+	if err != nil {
+		return r.RemoteAddr
 	}
-	return "ip:" + r.RemoteAddr
+	return host
 }

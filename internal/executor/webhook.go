@@ -88,7 +88,7 @@ func (e *WebhookExecutor) Execute(ctx context.Context, payload []byte) error {
 	req, err := http.NewRequestWithContext(ctx, method, wp.URL, bodyReader)
 	if err != nil {
 		// A malformed method/URL is a permanent, not transient, problem.
-		return NewPermanentError(fmt.Errorf("failed to build request: %w", err))
+		return NewPermanentError(fmt.Errorf("failed to build request: %w", safeError(err)))
 	}
 	if bodyReader != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -101,11 +101,11 @@ func (e *WebhookExecutor) Execute(ctx context.Context, payload []byte) error {
 	if err != nil {
 		var blocked *ErrBlockedDestination
 		if errors.As(err, &blocked) {
-			return NewPermanentError(fmt.Errorf("webhook request blocked: %w", err))
+			return NewPermanentError(fmt.Errorf("webhook request blocked: %w", safeError(err)))
 		}
 		// Network-level failures (DNS, connection refused, timeout) are
 		// transient by nature: retry.
-		return fmt.Errorf("webhook request failed: %w", err)
+		return fmt.Errorf("webhook request failed: %w", safeError(err))
 	}
 	defer resp.Body.Close()
 

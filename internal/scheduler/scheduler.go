@@ -48,6 +48,13 @@ type Scheduler struct {
 	// scheduler itself.
 	onClaim func(ClaimEvent)
 
+	// wake ends the wait between polls early when a worker becomes free.
+	wake chan struct{}
+
+	maintain      func(context.Context)
+	maintainEvery time.Duration
+	lastMaintain  time.Time
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -68,6 +75,7 @@ func NewScheduler(
 		pollInterval: pollInterval,
 		batchSize:    batchSize,
 		jobChannel:   jobChannel,
+		wake:         make(chan struct{}, 1),
 		ctx:          ctx,
 		cancel:       cancel,
 	}
@@ -85,6 +93,37 @@ func (s *Scheduler) EnableAdaptivePolling() {
 // For instrumentation only; must be called before Start.
 func (s *Scheduler) SetClaimObserver(fn func(ClaimEvent)) {
 	s.onClaim = fn
+}
+
+// SetMaintenance runs fn from the scheduling loop at most once per interval.
+// Must be called before Start.
+func (s *Scheduler) SetMaintenance(every time.Duration, fn func(context.Context)) {
+	s.maintainEvery, s.maintain = every, fn
+}
+
+// Wake asks for a poll now. It never blocks.
+func (s *Scheduler) Wake() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// ReleaseQueued returns claimed jobs that no worker took to PENDING. Call it
+// after both the scheduler and the workers have stopped.
+func (s *Scheduler) ReleaseQueued() {
+	ctx, cancel := context.WithTimeout(context.Background(), workerDispatchTimeout)
+	defer cancel()
+	for {
+		select {
+		case job := <-s.jobChannel:
+			if err := s.repository.RequeueScheduledJob(ctx, job.ID); err != nil {
+				log.Printf("Failed to release job %s: %v", job.ID, err)
+			}
+		default:
+			return
+		}
+	}
 }
 
 // Start begins the scheduling loop.
@@ -126,6 +165,9 @@ func (s *Scheduler) runFixedInterval() {
 		case <-ticker.C:
 			s.pollAndSchedule()
 
+		case <-s.wake:
+			s.pollAndSchedule()
+
 		case <-s.ctx.Done():
 			return
 		}
@@ -152,6 +194,7 @@ func (s *Scheduler) runAdaptive() {
 
 		select {
 		case <-time.After(s.pollInterval):
+		case <-s.wake:
 		case <-s.ctx.Done():
 			return
 		}
@@ -167,12 +210,26 @@ func (s *Scheduler) pollAndSchedule() bool {
 	// process restart to become eligible again.
 	s.recoverStaleScheduledJobs(s.ctx)
 
-	// Atomically claim pending jobs (locks + updates state to SCHEDULED)
+	if s.maintain != nil && time.Since(s.lastMaintain) >= s.maintainEvery {
+		s.lastMaintain = time.Now()
+		s.maintain(s.ctx)
+	}
+
+	// Claim only what can be handed over now. A claimed job that sits in a
+	// long queue looks abandoned, and other schedulers cannot take it.
+	limit := s.batchSize
+	if size := cap(s.jobChannel); size > 0 {
+		limit = min(limit, size-len(s.jobChannel))
+	}
+	if limit <= 0 {
+		return false
+	}
+
 	claimStart := time.Now()
-	jobs, err := s.repository.ClaimPendingJobs(s.ctx, s.batchSize)
+	jobs, err := s.repository.ClaimPendingJobs(s.ctx, limit)
 	claimDuration := time.Since(claimStart)
 
-	full := len(jobs) == s.batchSize
+	full := len(jobs) == limit
 	if s.onClaim != nil {
 		s.onClaim(ClaimEvent{Duration: claimDuration, Claimed: len(jobs), Full: full})
 	}

@@ -79,3 +79,26 @@ func (r *KeyRepository) Count(ctx context.Context) (int, error) {
 	}
 	return count, nil
 }
+
+// EnsureDemoKey makes hash the only active key with this name.
+func (r *KeyRepository) EnsureDemoKey(ctx context.Context, id, hash, name string) error {
+	if _, err := r.pool.Exec(ctx,
+		`INSERT INTO api_keys (id, key_hash, name) VALUES ($1, $2, $3)
+		 ON CONFLICT (key_hash) DO UPDATE SET revoked_at = NULL`, id, hash, name); err != nil {
+		return fmt.Errorf("register demo key: %w", err)
+	}
+	_, err := r.pool.Exec(ctx,
+		`UPDATE api_keys SET revoked_at = now()
+		 WHERE name = $1 AND key_hash <> $2 AND revoked_at IS NULL`, name, hash)
+	return err
+}
+
+// RevokeByName revokes every active key with this name and reports how many.
+func (r *KeyRepository) RevokeByName(ctx context.Context, name string) (int64, error) {
+	tag, err := r.pool.Exec(ctx,
+		`UPDATE api_keys SET revoked_at = now() WHERE name = $1 AND revoked_at IS NULL`, name)
+	if err != nil {
+		return 0, fmt.Errorf("revoke api keys: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}

@@ -10,11 +10,12 @@ A PostgreSQL-backed asynchronous job orchestration service in Go. Orchestrix pro
 - **DAG Dependency Execution** — Cycle-safe dependency graphs. Jobs with `depends_on` wait for parent completion; permanently failed parents cascade cancellations downstream.
 - **Automatic Retries & Backoff** — Configurable exponential backoff with jitter and persisted `next_run_at` scheduling.
 - **Concurrent Worker Pool** — Bounded worker pools with panic isolation and context cancellation.
-- **Adaptive Scheduling** — Immediately claims another batch when the previous claim was full; waits for the configured poll interval after a partial or empty claim. Claims use `SELECT ... FOR UPDATE SKIP LOCKED`.
+- **Adaptive Scheduling** — Claims only as many jobs as workers can take, in turns between API keys, using `FOR UPDATE SKIP LOCKED`. A finished job wakes the scheduler.
+- **Leases & Recovery** — Running jobs hold a lease renewed by heartbeat. Jobs from a crashed worker are retried, and cancelling a running job stops it. Execution is at-least-once, so job handlers must tolerate a repeat.
 - **Tenant Isolation & Auth** — API key authentication (`Bearer`) with SHA-256 hash storage and tenant-scoped job operations.
 - **SSRF-Safe Webhooks** — Outbound webhook requests validated at dial-time against private/link-local/loopback CIDRs.
 - **Persistent Storage** — PostgreSQL persistence via `pgx/v5` connection pooling with versioned SQL migrations.
-- **Observability** — Built-in Prometheus metrics (`/metrics`) and health checks (`/health`).
+- **Observability** — Prometheus metrics (`/metrics`, needs a non-demo API key), liveness (`/healthz`) and readiness (`/health`).
 - **Bounded Worker Shutdown** — Lets in-flight jobs run for a grace period, then cancels their contexts and waits for a bounded force-stop window.
 
 ---
@@ -41,7 +42,7 @@ curl -X POST https://orchestrix-3dp3.onrender.com/api/v1/jobs \
 curl https://orchestrix-3dp3.onrender.com/api/v1/jobs/<JOB_ID> \
   -H "Authorization: Bearer orx_demo_reviewer_2026"
 ```
-*Reviewer demo keys are tenant-isolated, rate-limited (120 req/min), and restricted from dispatching outbound webhooks.*
+*The demo key is rate-limited (120 req/min) and cannot create outbound webhooks. Everyone using it shares one tenant, so do not send anything private.*
 
 ---
 
@@ -49,7 +50,7 @@ curl https://orchestrix-3dp3.onrender.com/api/v1/jobs/<JOB_ID> \
 
 ### Prerequisites
 - Docker & Docker Compose
-- Go 1.24+ (for local development)
+- Go 1.25+ (for local development)
 
 ### Run with Docker
 ```bash
@@ -59,11 +60,14 @@ docker-compose up -d
 curl http://localhost:8080/health
 ```
 
-*Note on Authentication:* On initial startup without pre-existing keys, the server generates an administrative API key and logs it once:
+*Note on Authentication:* set `ADMIN_API_KEY` to a long random value before the first start. The server stores only its hash and never prints keys.
+
 ```bash
-docker-compose logs orchestrix | grep -A2 "Generated initial API key"
+export ADMIN_API_KEY="orx_$(openssl rand -hex 32)"
+docker-compose up -d
 ```
-Pass this key in the `Authorization: Bearer <key>` header. To pre-configure your own key, set the `ADMIN_API_KEY` environment variable prior to boot.
+
+The public demo key exists only while `DEMO_API_KEY` is set.
 
 ### Run Locally
 ```bash
@@ -81,7 +85,7 @@ DB_PASSWORD=orchestrix_dev_password go run cmd/server/main.go
 
 ## API Usage
 
-All API endpoints (except `/health`) require `Authorization: Bearer <key>`. Requests are isolated per API key.
+All `/api` endpoints and `/metrics` require `Authorization: Bearer <key>`. Requests are isolated per API key.
 
 ### 1. Create a Job
 ```bash
@@ -172,6 +176,8 @@ WAITING ──(all parents succeed)──► PENDING ──► SCHEDULED ──�
 
 ## Performance and Benchmarks
 
+> The figures below were measured before the claim query, worker loop and queue size changed. Treat them as historical until re-run.
+
 The following are single local measurements, not maximum-capacity or production claims. Test setup, host details, raw output, and limitations are recorded with each result.
 
 | Workload | Configuration | Measured result |
@@ -207,10 +213,10 @@ Keep generated summaries with the run's commit, server/database configuration, a
 
 | Area | Protection Mechanism |
 | :--- | :--- |
-| **Authentication** | Bearer API Keys stored as SHA-256 hashes. Verified via constant-time comparison. |
+| **Authentication** | Bearer API keys stored as SHA-256 hashes. Failed attempts are throttled per client address. |
 | **Tenant Isolation** | Public API job lookups and lists are scoped by `owner_key_id`. Cross-tenant lookups return uniform `404 Not Found`. |
 | **SSRF Prevention** | Custom `http.Transport` validating resolved IPs at dial time (blocks loopback, RFC 1918, link-local, multicast). |
-| **Rate Limiting** | Token-bucket rate limiter (120 req/min, burst 30) per API key / IP address. Public health exempt. |
+| **Rate Limiting** | Token bucket (120 req/min, burst 30) per verified API key, or per client address on public routes. In memory, so each instance counts separately. |
 | **DoS Defenses** | Request body capped at 1 MiB (`MaxBytesReader`), `?limit=` capped at 500, CPU `work_factor` capped at 100,000. |
 | **Error Masking** | Internal SQL and driver error details logged server-side only; callers receive safe generic messages. |
 
@@ -229,7 +235,9 @@ The HTTP port and shutdown timeout are loaded from `configs/base.yaml`. Database
 | `DB_PASSWORD` | *(Required)* | Database password |
 | `DB_NAME` | `orchestrix_dev` | Database name |
 | `DB_SSLMODE` | `disable` | SSL mode (`disable`, `require`, `verify-full`) |
-| `ADMIN_API_KEY` | *(Optional)* | Initial API key to seed on first startup |
+| `ADMIN_API_KEY` | *(Optional)* | API key to register at startup. Required to create the first key |
+| `DEMO_API_KEY` | *(Unset)* | Enables a restricted public key with this value |
+| `TRUSTED_PROXY_HOPS` | `0` | Reverse proxies whose `X-Forwarded-For` entries are believed |
 
 ---
 
@@ -241,13 +249,11 @@ The HTTP port and shutdown timeout are loaded from `configs/base.yaml`. Database
 - `orchestrix_jobs_failed_total` — Counter of failed jobs.
 - `orchestrix_jobs_cancelled_total` — Counter of cancelled jobs.
 - `orchestrix_job_duration_seconds` — Execution duration histogram.
-- `orchestrix_queue_depth` — Current queue gauge.
+- `orchestrix_queue_depth` — Jobs waiting for a worker, read at scrape time.
 - `orchestrix_http_requests_total` — Counter vector by method, endpoint, and status code.
 
-### Health Check (`GET /health`)
-Returns `200 OK` with timestamp when the HTTP server is alive.
-
----
+### Health Checks
+`GET /healthz` returns 200 while the process is alive. `GET /health` also pings PostgreSQL and returns 503 if it cannot.
 
 ## Project Structure
 
@@ -293,5 +299,3 @@ go tool cover -func=coverage.out
 # Run Go benchmarks (database-backed benchmarks use the same disposable database)
 go test -bench=. -benchmem ./...
 ```
-No raw benchmark output is archived, so this README makes no measured performance claims.
-
